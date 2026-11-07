@@ -29,6 +29,7 @@ void stt_pc_controls_frame(void);
 #include "caption_pages.h"
 #include "caption_reflow.h"
 #include "caption_names.h"
+#include "pc_settings.h"
 
 namespace {
 struct Entry {std::string uid;std::vector<unsigned char> raw;std::wstring text;std::vector<size_t> timeline;std::vector<std::vector<unsigned char>> contexts;uint32_t header_words=0;std::vector<stt_caption::Page> pages;};
@@ -55,6 +56,10 @@ struct State {
     std::unordered_map<uint16_t,wchar_t> name_glyphs;
     std::vector<size_t> source_offsets;
     std::wstring name_key;
+    uint32_t language_base=0;
+    size_t language_entry=SIZE_MAX,language_words=0;
+    bool chinese=true;
+    int font_pixels=28;
 };
 State& primary_state() { static State s; return s; }
 State& extra_state(unsigned slot){static State extra[2];return extra[slot-1];}
@@ -111,8 +116,8 @@ bool fits(const std::wstring& text,int x) {
         if(!GetTextExtentPoint32W(dc,text.data()+start,static_cast<int>(end-start),&size)||size.cx>(304-x)*2)ok=false;start=end+1;}
     SelectObject(dc,old);DeleteObject(font);DeleteDC(dc);return ok;
 }
-bool layout_page(const std::wstring& text,int x,unsigned lines,std::wstring& output){
-    HDC dc=CreateCompatibleDC(nullptr);HFONT font=CreateFontW(-28,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,NONANTIALIASED_QUALITY,DEFAULT_PITCH,L"Microsoft JhengHei");
+bool layout_page(const std::wstring& text,int x,unsigned lines,std::wstring& output,int font_pixels=28){
+    HDC dc=CreateCompatibleDC(nullptr);HFONT font=CreateFontW(-font_pixels,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,NONANTIALIASED_QUALITY,DEFAULT_PITCH,L"Microsoft JhengHei");
     auto old=SelectObject(dc,font);
     bool result=stt_caption::reflow(text,(304-x)*2,lines,[&](const std::wstring& t){SIZE size{};return GetTextExtentPoint32W(dc,t.data(),int(t.size()),&size)?size.cx:INT_MAX;},output);
     SelectObject(dc,old);DeleteObject(font);DeleteDC(dc);return result;
@@ -171,7 +176,7 @@ void raster(State& s) {
     if(!bm) {DeleteDC(dc);return;}
     auto old=SelectObject(dc,bm);
     RECT area{0,0,W,H};HBRUSH brush=CreateSolidBrush(s.in_frame?RGB(0,0,0):RGB(18,24,30));FillRect(dc,&area,brush);DeleteObject(brush);
-    HFONT font=CreateFontW(-28,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+    HFONT font=CreateFontW(-s.font_pixels,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,NONANTIALIASED_QUALITY,DEFAULT_PITCH,L"Microsoft JhengHei");
     auto oldFont=SelectObject(dc,font);SetTextColor(dc,RGB(255,255,255));SetBkMode(dc,TRANSPARENT);
     if(s.in_frame) {
@@ -211,17 +216,19 @@ int refresh_slot(CPUState*) {
     auto& s=state();
     {
         std::lock_guard<std::mutex> lock(s.mutex);
-        if(!s.loaded) load(s);
-        if(s.signature.empty() && s.entries.empty()) return 0;
         bool found=false;
         for(unsigned slot=0;slot<3;++slot) {
             if(slot!=s.fixed_slot)continue;
             uint32_t table=0x800c6b88+slot*44,flags=0,modeWord=0,ptr=0;
-            if(!peek(table,flags)||!(flags&1)||!peek(table+0x10,modeWord)||!peek(table+0x20,ptr))continue;
+            if(!peek(table,flags)||!(flags&1)){s.language_base=0;continue;}
+            if(!peek(table+0x10,modeWord)||!peek(table+0x20,ptr))continue;
             unsigned mode=modeWord&255;
+            if(mode==6)s.language_base=0;
             if(mode!=0 && mode!=1 && mode!=4 && mode!=5)continue;
             auto name_pointer=stt_caption::name_pointer(peek,table,ptr);ptr=name_pointer.source;
             if((ptr&1) || ptr<0x80010000 || ptr>0x80200000)continue;
+            if(!s.loaded) load(s);
+            if(s.signature.empty() && s.entries.empty())continue;
             uint32_t base=0;
             size_t selected=SIZE_MAX;
             if(!s.entries.empty()) {
@@ -247,6 +254,15 @@ int refresh_slot(CPUState*) {
             const auto& raw=selected<s.entries.size()?s.entries[selected].raw:s.signature;
             auto sample=stt_caption::sample(base,raw.size(),flags,mode,ptr);
             if(!sample.visible)continue;
+            if(s.language_base!=base || s.language_entry!=selected ||
+               (mode==0 && sample.words==0 && s.language_words!=0)){
+                s.language_base=base;
+                s.language_entry=selected;
+                s.chinese=stt_pc::chinese_dialogue().load();
+                s.font_pixels=(28*stt_pc::dialogue_size().load()+50)/100;
+            }
+            s.language_words=sample.words;
+            if(!s.chinese)continue;
             uint32_t xy=0;peek(table+4,xy);int x=static_cast<int16_t>(xy>>16);
             peek(table+8,xy);int y=static_cast<int16_t>(xy&65535);
             size_t page=0,local_words=sample.words;bool named=false;
@@ -265,9 +281,9 @@ int refresh_slot(CPUState*) {
                 if(selected<s.entries.size()){
                     const auto& e=s.entries[selected];std::wstring laid_out;
                     unsigned max_lines=std::min(unsigned(4-named),unsigned((240-y)/16));
-                    std::string key=e.uid+":"+std::to_string(page)+":"+std::to_string(x)+":"+std::to_string(max_lines)+":"+std::to_string(std::hash<std::wstring>{}(resolved.key));
+                    std::string key=e.uid+":"+std::to_string(page)+":"+std::to_string(x)+":"+std::to_string(max_lines)+":"+std::to_string(s.font_pixels)+":"+std::to_string(std::hash<std::wstring>{}(resolved.key));
                     if(s.rejected.count(key))continue;
-                    if(!layout_page(resolved.page.text,x,max_lines,laid_out)){
+                    if(!layout_page(resolved.page.text,x,max_lines,laid_out,s.font_pixels)){
                         if(s.rejected.size()<512&&s.rejected.insert(key).second)std::fprintf(stderr,"STT_P1 rejected %s page=%zu reason=page_capacity x=%d y=%d lines=%u\n",e.uid.c_str(),page,x,y,max_lines);
                         continue;
                     }
@@ -369,4 +385,21 @@ struct Register {
         std::fprintf(stderr,"STT_P1 hooks=%d,%d,%d,%d,%d\n",a,b,c,d,e);
     }
 } registration;
+}
+
+extern "C" uint64_t stt_pc_dialogue_wait(){
+    uint32_t flags=0;
+    for(unsigned slot=1;slot<3;++slot)
+        if(peek(0x800c6b88+slot*44,flags)&&(flags&1))return 0;
+    auto& caption=primary_state();
+    std::lock_guard<std::mutex> lock(caption.mutex);
+    if(!caption.active||!caption.presentation_visible||caption.visible!=caption.caption.size()||
+       caption.entry_index>=caption.entries.size()||caption.entries[caption.entry_index].header_words==0)return 0;
+    uint32_t mode=0,pointer=0;
+    if(!peek(0x800c6b88,flags)||!(flags&1)||!peek(0x800c6b98,mode)||!peek(0x800c6ba8,pointer))return 0;
+    mode&=255;
+    const auto& entry=caption.entries[caption.entry_index];
+    const auto& page=entry.pages[caption.page_index];
+    if((mode!=1&&mode!=4&&mode!=5)||pointer!=caption.base+page.end*2)return 0;
+    return (uint64_t(caption.base)<<32)|pointer;
 }

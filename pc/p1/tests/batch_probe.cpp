@@ -14,7 +14,10 @@ void psx_host_write_half(uint32_t,uint16_t){}
 }
 void word(uint32_t a,uint32_t v){std::memcpy(ram.data()+(a&0x1fffff),&v,4);}
 int main(){
-    auto& s=state();load(s);if(s.entries.size()<100)return 1;
+    auto& s=state();refresh(nullptr);if(s.loaded)return 58;
+    load(s);if(s.entries.size()<100)return 1;
+    stt_pc::chinese_dialogue().store(true);
+    stt_pc::dialogue_size().store(100);
     for(const auto& e:s.entries)for(const auto& page:e.pages){auto map=stt_caption::page_timeline(page,page.text);
         if(map.size()!=page.raw.size()/2+1||map.back()!=page.text.size())return 2;
         if(!std::is_sorted(map.begin(),map.end()))return 3;}
@@ -133,5 +136,18 @@ int main(){
     refresh(nullptr);
     if(s.active)return 53;
     std::puts("short text: cold lookup, previous-dialogue wait isolation, terminal lookup and context rejection passed");
+    place(a,0,1);
+    stt_pc::chinese_dialogue().store(false);
+    place(a,0,2);
+    if(!s.active)return 54;
+    place(b,0,0);
+    if(s.active||s.chinese)return 55;
+    stt_pc::chinese_dialogue().store(true);
+    stt_pc::dialogue_size().store(85);
+    place(b,0,1);
+    if(s.active)return 56;
+    place(a,0,0);
+    if(!s.active||s.font_pixels!=24)return 57;
+    std::puts("settings: Chinese/Japanese selection and font size take effect at the next dialogue");
     std::printf("batch_probe: %zu records validated; replacement, backward seek, wait, clear, mid-dialogue recovery, width rejection, slot isolation passed\n",s.entries.size());return 0;
 }

@@ -2,9 +2,9 @@ param([switch]$Headless, [ValidateRange(0,60)][int]$StopAfterSeconds = 0)
 $ErrorActionPreference = 'Stop'
 $workspaceRoot = Split-Path -Parent $PSScriptRoot
 $env:Path = "$workspaceRoot/work/toolchain/portable/bin;$env:Path"
-$exe = "$PSScriptRoot/build-runtime/STT2001_PC_Chinese_ShortText.exe"
+$exe = "$PSScriptRoot/build-runtime/STT2001_PC_Settings.exe"
 if (-not (Test-Path -LiteralPath $exe)) { throw 'Run pc/build-p1.ps1 first.' }
-$arguments = @('--renderer','opengl','--game',('"'+$PSScriptRoot+'/game.toml"'),
+$arguments = @('--no-launcher','--renderer','opengl','--game',('"'+$PSScriptRoot+'/game.toml"'),
     '--bios',('"'+$workspaceRoot+'/reference/psxrecomp/bios/openbios.bin"'),
     '--memcard-dir',('"'+$PSScriptRoot+'/saves-p1"'))
 if ($Headless) { $arguments += '--headless' }
@@ -19,7 +19,22 @@ $options = @{
     PassThru = $true
 }
 if ($Headless) { $options.WindowStyle = 'Hidden' } else { $options.NoNewWindow = $true }
-$game = Start-Process @options
+$resolution = 1
+$preferences = Join-Path (Split-Path -Parent $exe) 'stt2001-settings.ini'
+if (Test-Path -LiteralPath $preferences) {
+    foreach ($line in Get-Content -LiteralPath $preferences) {
+        if ($line -match '^\s*StartupResolution\s*=\s*([1-4])\s*$') {
+            $resolution = [int]$Matches[1]
+        }
+    }
+}
+$previousResolution = $env:PSX_INTERNAL_RESOLUTION
+try {
+    $env:PSX_INTERNAL_RESOLUTION = "${resolution}x"
+    $game = Start-Process @options
+} finally {
+    $env:PSX_INTERNAL_RESOLUTION = $previousResolution
+}
 # Cache the handle before waiting; Windows PowerShell 5.1 can otherwise expose
 # a null ExitCode after Start-Process even when the child exited normally.
 $processHandle = $game.Handle
